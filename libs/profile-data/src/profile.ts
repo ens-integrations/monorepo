@@ -1,10 +1,25 @@
-import { createPublicClient, http } from 'viem';
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  createPublicClient,
+  http,
+  parseAbi,
+} from 'viem';
 import { normalize } from 'viem/ens';
 import { mainnet } from 'viem/chains';
 
 import { AccountProfile } from '@daohaus/utils';
 
 import { transformProfile } from './utils';
+
+// The canonical ENS Universal Resolver, required for ENSv2. viem v1 defaults to
+// an older deployment with a different `reverse` signature, so we can't use its
+// `getEnsName` here. Once on viem >= 2.35.0 this can go back to the defaults.
+const ENS_UNIVERSAL_RESOLVER = '0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe';
+const ENS_UNIVERSAL_RESOLVER_ABI = parseAbi([
+  'function reverse(bytes lookupAddress, uint256 coinType) view returns (string primary, address resolver, address reverseResolver)',
+]);
+const ETH_COIN_TYPE = BigInt(60);
 
 export const getProfileForAddress = async ({
   address,
@@ -45,13 +60,23 @@ const getENSReverseResolver = async ({
         chain: mainnet,
         transport: http(candidate),
       });
-      const ensName = await client.getEnsName({
-        address: address as `0x${string}`,
+      const [ensName] = await client.readContract({
+        address: ENS_UNIVERSAL_RESOLVER,
+        abi: ENS_UNIVERSAL_RESOLVER_ABI,
+        functionName: 'reverse',
+        args: [address as `0x${string}`, ETH_COIN_TYPE],
       });
       if (!ensName) return; // No reverse record, stop.
-      const ensText = await client.getEnsAvatar({
-        name: normalize(ensName),
-      });
+      const ensText = await client
+        .getEnsAvatar({
+          name: normalize(ensName),
+          universalResolverAddress: ENS_UNIVERSAL_RESOLVER,
+        })
+        .catch((err) => {
+          // The resolver has no avatar to give, keep the name.
+          if (isContractRevert(err)) return null;
+          throw err;
+        });
       return {
         domain: {
           name: ensName,
@@ -78,6 +103,11 @@ const getENSReverseResolver = async ({
   }
   // All candidates failed – silent.
 };
+
+const isContractRevert = (err: unknown) =>
+  err instanceof BaseError &&
+  err.walk((e) => e instanceof ContractFunctionRevertedError) instanceof
+    ContractFunctionRevertedError;
 
 // Build ordered list of RPC candidates for ENS resolution.
 // Priority: provided rpcUri -> NX_ENS_FALLBACK_RPC -> Alchemy (if key) -> Infura (if key) -> public Cloudflare
